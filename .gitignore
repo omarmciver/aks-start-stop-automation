@@ -1,0 +1,9 @@
+# Local param overrides that may hold subscription-specific or secret values
+*.local.bicepparam
+
+# Bicep build artifacts (compile on demand, don't commit)
+main.json
+
+# OS / editor cruft
+.DS_Store
+*.swp
