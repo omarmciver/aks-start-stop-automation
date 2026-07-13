@@ -18,6 +18,10 @@ Deploys at **resource-group scope**.
 
 > Prefer the Logic App where you can — it's less to manage. Use this when Consumption / connectors are unavailable.
 
+**Two more siblings** for tighter policy constraints:
+- [**aks-start-stop-functions**](https://github.com/omarmciver/aks-start-stop-functions) — timer Function App on a **Basic B1** plan (~$13/mo). For when Consumption *and* Automation are blocked and B1 is your lowest allowed plan.
+- [**aks-start-stop-logic-app → `standard/`**](https://github.com/omarmciver/aks-start-stop-logic-app/tree/main/standard) — Logic Apps **Standard** on a WS1 plan (~$175/mo). For when you already run a WS1 plan.
+
 ## What it creates
 
 | Resource | Count | Purpose |
