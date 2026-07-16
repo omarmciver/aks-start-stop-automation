@@ -1,4 +1,4 @@
-metadata description = 'Schedules an Azure Automation runbook to start/stop every AKS cluster in this resource group on a weekly recurrence. Agentless (managed identity), no Logic App / connector. Policy-friendly alternative to omarmciver/aks-start-stop-logic-app. Deploy at resource-group scope.'
+metadata description = 'Schedules an Azure Automation runbook to start/stop (or, in ScaleNodePools mode, scale the node pools of) every AKS cluster in this resource group on a weekly recurrence. Agentless (managed identity), no Logic App / connector. Policy-friendly alternative to omarmciver/aks-start-stop-logic-app. Deploy at resource-group scope.'
 
 targetScope = 'resourceGroup'
 
@@ -52,6 +52,20 @@ param runbookContentUri string = 'https://raw.githubusercontent.com/omarmciver/a
 @description('Az.Accounts version imported into the PowerShell 7.2 runtime (provides Connect-AzAccount + Invoke-AzRestMethod). Pinned to a 7.2-stable 2.x release to avoid assembly-load conflicts on the 7.2 sandbox; the runtime does not guarantee it pre-installed, so it is imported explicitly.')
 param azAccountsModuleVersion string = '2.19.0'
 
+@description('Scheduler behavior. StopStart = az aks stop/start (lowest cost, but tears down the API-server PLS and breaks a cross-tenant Private Endpoint). ScaleNodePools = scale user pools to 0 and the system pool to systemPoolMinCount, keeping the control plane + PLS alive so the PE survives. The two modes are mutually exclusive.')
+@allowed([
+  'StopStart'
+  'ScaleNodePools'
+])
+param schedulerMode string = 'StopStart'
+
+@description('Publicly reachable URI of the node-pool scaling runbook (used when schedulerMode = ScaleNodePools).')
+param nodePoolRunbookContentUri string = 'https://raw.githubusercontent.com/omarmciver/aks-start-stop-automation/main/runbooks/Set-AksNodePoolState.ps1'
+
+@description('Node count the SYSTEM pool is scaled to off-hours in ScaleNodePools mode (AKS requires >= 1).')
+@minValue(1)
+param systemPoolMinCount int = 1
+
 @description('Assign roles to the Automation Account managed identity so it can list and start/stop the clusters. Set false to manage RBAC yourself.')
 param createRoleAssignment bool = true
 
@@ -93,6 +107,15 @@ var commonRunbookParams = {
   ResourceGroupName: resourceGroup().name
   AksApiVersion: aksApiVersion
   ResourcesApiVersion: resourcesApiVersion
+}
+
+var isStopStart = schedulerMode == 'StopStart'
+var isScale = schedulerMode == 'ScaleNodePools'
+var nodePoolRunbookName = 'Set-AksNodePoolState'
+var nodePoolCommonParams = {
+  SubscriptionId: subscription().subscriptionId
+  ResourceGroupName: resourceGroup().name
+  SystemPoolMinCount: string(systemPoolMinCount)
 }
 
 // ---------------------------------------------------------------------------
@@ -147,8 +170,30 @@ resource runbook 'Microsoft.Automation/automationAccounts/runbooks@2024-10-23' =
   ]
 }
 
+// Second runbook: scales node pools (user->0, system->min) instead of stopping the
+// cluster, keeping the API-server PLS alive so a cross-tenant PE never disconnects.
+// Always deployed; only scheduled when schedulerMode = ScaleNodePools.
+resource nodePoolRunbook 'Microsoft.Automation/automationAccounts/runbooks@2024-10-23' = {
+  parent: automationAccount
+  name: nodePoolRunbookName
+  location: location
+  tags: tags
+  properties: {
+    runbookType: 'PowerShell72'
+    logProgress: false
+    logVerbose: false
+    description: 'Scale AKS node pools off-hours and restore on-hours (dynamic tag-stash, autoscaler-aware). Avoids the PE-breaking stop/start.'
+    publishContentLink: {
+      uri: nodePoolRunbookContentUri
+    }
+  }
+  dependsOn: [
+    azAccountsModule
+  ]
+}
+
 // ---------------------------------------------------------------------------
-// Schedules + job schedules (start)
+// Schedules + job schedules (on-hours / off-hours)
 // ---------------------------------------------------------------------------
 
 resource startSchedule 'Microsoft.Automation/automationAccounts/schedules@2024-10-23' = if (enableStart) {
@@ -166,7 +211,7 @@ resource startSchedule 'Microsoft.Automation/automationAccounts/schedules@2024-1
   }
 }
 
-resource startJobSchedule 'Microsoft.Automation/automationAccounts/jobSchedules@2024-10-23' = if (enableStart) {
+resource startJobSchedule 'Microsoft.Automation/automationAccounts/jobSchedules@2024-10-23' = if (enableStart && isStopStart) {
   parent: automationAccount
   // Deterministic GUID => idempotent redeploys. NOTE: changing the parameters below
   // on an existing deployment requires deleting this job schedule first (the RP
@@ -181,6 +226,23 @@ resource startJobSchedule 'Microsoft.Automation/automationAccounts/jobSchedules@
     }
     parameters: union(commonRunbookParams, {
       Action: 'start'
+    })
+  }
+}
+
+// ScaleNodePools mode: on-hours schedule restores the pools.
+resource scaleUpJobSchedule 'Microsoft.Automation/automationAccounts/jobSchedules@2024-10-23' = if (enableStart && isScale) {
+  parent: automationAccount
+  name: guid(automationAccount.id, nodePoolRunbookName, 'scale-up')
+  properties: {
+    schedule: {
+      name: startSchedule.name
+    }
+    runbook: {
+      name: nodePoolRunbook.name
+    }
+    parameters: union(nodePoolCommonParams, {
+      Action: 'scale-up'
     })
   }
 }
@@ -204,7 +266,7 @@ resource stopSchedule 'Microsoft.Automation/automationAccounts/schedules@2024-10
   }
 }
 
-resource stopJobSchedule 'Microsoft.Automation/automationAccounts/jobSchedules@2024-10-23' = if (enableStop) {
+resource stopJobSchedule 'Microsoft.Automation/automationAccounts/jobSchedules@2024-10-23' = if (enableStop && isStopStart) {
   parent: automationAccount
   name: guid(automationAccount.id, runbookName, 'stop')
   properties: {
@@ -216,6 +278,23 @@ resource stopJobSchedule 'Microsoft.Automation/automationAccounts/jobSchedules@2
     }
     parameters: union(commonRunbookParams, {
       Action: 'stop'
+    })
+  }
+}
+
+// ScaleNodePools mode: off-hours schedule scales the pools down.
+resource scaleDownJobSchedule 'Microsoft.Automation/automationAccounts/jobSchedules@2024-10-23' = if (enableStop && isScale) {
+  parent: automationAccount
+  name: guid(automationAccount.id, nodePoolRunbookName, 'scale-down')
+  properties: {
+    schedule: {
+      name: stopSchedule.name
+    }
+    runbook: {
+      name: nodePoolRunbook.name
+    }
+    parameters: union(nodePoolCommonParams, {
+      Action: 'scale-down'
     })
   }
 }
@@ -246,8 +325,14 @@ output automationAccountName string = automationAccount.name
 @description('Principal ID of the Automation Account managed identity (grant RBAC to this if createRoleAssignment=false).')
 output managedIdentityPrincipalId string = automationAccount.identity.principalId
 
-@description('Name of the runbook.')
+@description('Name of the start/stop runbook.')
 output runbookName string = runbook.name
+
+@description('Name of the node-pool scaling runbook.')
+output nodePoolRunbookName string = nodePoolRunbook.name
+
+@description('Active scheduler mode.')
+output activeSchedulerMode string = schedulerMode
 
 @description('Names of the created schedules.')
 output scheduleNames array = union(enableStart ? ['aks-start'] : [], enableStop ? ['aks-stop'] : [])

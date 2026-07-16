@@ -28,7 +28,7 @@ Deploys at **resource-group scope**.
 |---|---|---|
 | `Microsoft.Automation/automationAccounts` | 1 | Free-tier account with a system-assigned managed identity |
 | `.../powerShell72Modules` (`Az.Accounts`) | 1 | Imported explicitly — not guaranteed pre-installed in the PS 7.2 runtime |
-| `.../runbooks` | 1 | PowerShell 7.2 runbook, parameterised by `Action` = `start` / `stop` |
+| `.../runbooks` | 2 | Start/stop runbook + node-pool scaling runbook (only one is scheduled, per `schedulerMode`) |
 | `.../schedules` | up to 2 | Weekly `aks-start` and `aks-stop` schedules |
 | `.../jobSchedules` | up to 2 | Bind each schedule to the runbook with the right `Action` |
 | `Microsoft.Authorization/roleAssignments` | optional | Lets the identity list + start/stop the clusters |
@@ -40,6 +40,21 @@ GET  /subscriptions/{sub}/resourceGroups/{rg}/resources?api-version=...   # list
      where type == 'Microsoft.ContainerService/managedClusters'           # filter (client-side)
 POST {clusterId}/start|stop?api-version=...                               # act, per cluster
 ```
+
+## Scheduler modes
+
+Two mutually-exclusive behaviors, chosen with `schedulerMode`:
+
+| Mode | Off-hours action | Cost | API-server Private Endpoint |
+|---|---|---|---|
+| **`StopStart`** (default) | `az aks stop` (control plane deallocated) | lowest | ❌ **breaks** — stop/start recreates the Private Link Service, leaving a dangling PE |
+| **`ScaleNodePools`** | user pools → 0, system pool → `systemPoolMinCount` | 1 system node + control plane | ✅ **survives** — control plane + PLS stay up |
+
+Use **`ScaleNodePools`** when the cluster's API server is fronted by a Private Endpoint you can't easily recreate (e.g. a cross-tenant Bastion PE): `az aks stop` tears down and recreates the Private Link Service, leaving the PE dangling (Disconnected). Scaling keeps the control plane alive so the PE never disconnects — trading a small always-on system-node cost for eliminating the breakage.
+
+**How scale state is preserved:** the runbook is stateless, so on scale-down it stashes each pool's prior size in the **cluster's tags** (`aksched-restore-<pool>`, plus an `aksched-state=scaled-down` guard) and reads them back on scale-up. Autoscaling pools have their `min`/`max` stashed, the autoscaler disabled for the off-hours count, and re-enabled on restore. Pools are scaled **one at a time** (AKS rejects concurrent operations, returning 409), so a run takes a few minutes per pool — factor that into the Free tier's 500 job-min/month if you have many clusters/pools.
+
+> **RBAC:** the **Azure Kubernetes Service Contributor Role** (already granted) covers `agentPools/write` and the cluster tag write. If you hit 403s, ensure the identity has `Microsoft.ContainerService/managedClusters/write` + `.../agentPools/write`.
 
 ## Prerequisite: the runbook script must be reachable
 
@@ -86,6 +101,9 @@ az deployment group create -g rg-my-aks -f main.bicep \
 | `resourcesApiVersion` | string | `2021-04-01` | API version for the RG resource list. |
 | `runbookContentUri` | string | this repo's raw URL | Where to fetch the runbook script (see prerequisite above). |
 | `azAccountsModuleVersion` | string | `2.19.0` | Az.Accounts version imported into the PS 7.2 runtime (7.2-stable 2.x pin). |
+| `schedulerMode` | string | `StopStart` | `StopStart` (az aks stop/start) or `ScaleNodePools` (scale pools, keeps the PE alive). |
+| `nodePoolRunbookContentUri` | string | this repo's raw URL | Source of the scaling runbook (`ScaleNodePools` mode). |
+| `systemPoolMinCount` | int | `1` | System pool off-hours node count (`ScaleNodePools` mode; AKS min 1). |
 | `createRoleAssignment` | bool | `true` | Auto-assign RBAC to the identity. |
 | `roleDefinitionIds` | array | `[Reader, AKS Contributor]` | Built-in role **GUIDs** granted to the identity. |
 | `tags` | object | `{}` | Tags on the Automation Account. |
